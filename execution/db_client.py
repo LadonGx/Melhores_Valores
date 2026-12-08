@@ -614,13 +614,20 @@ def delete_product(product_id: str) -> bool:
     connect_db()
     try:
         deleted = _delete_product_rows(product_id)
-        logger.info(f"Produto {product_id} removido com sucesso.")
-        # Os itens de grupo saem em cascata; grupos que ficaram com < 2 anúncios somem
-        _prune_small_groups()
-        return deleted is not None
     except Exception as e:
         logger.error(f"Erro ao deletar produto {product_id}: {e}")
         return False
+    logger.info(f"Produto {product_id} removido com sucesso.")
+    # Os itens de grupo saem em cascata; grupos que ficaram com < 2 anúncios somem.
+    # Falha na limpeza não pode virar False (404) para um produto que já foi apagado.
+    try:
+        _prune_small_groups_after_delete()
+    except Exception as e:
+        logger.error(
+            f"Produto {product_id} removido, mas falhou a limpeza dos grupos com menos de "
+            f"{MIN_GROUP_SIZE} anúncios: {e}"
+        )
+    return deleted is not None
 
 
 # ─────────────────────────────────────────────
@@ -653,6 +660,13 @@ def _prune_small_groups() -> int:
     if small:
         db.productgroup.delete_many(where={"id": {"in": small}})
     return len(small)
+
+
+@_with_reconnect
+def _prune_small_groups_after_delete() -> int:
+    """Versão com reconexão de _prune_small_groups, usada por delete_product."""
+    connect_db()
+    return _prune_small_groups()
 
 
 @_with_reconnect

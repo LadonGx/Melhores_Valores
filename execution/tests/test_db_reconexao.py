@@ -29,6 +29,8 @@ class FakePrisma:
         self.product = MagicMock()
         self.checkattempt = MagicMock()
         self.searchresult = MagicMock()
+        self.pricehistory = MagicMock()
+        self.productgroup = MagicMock()
 
     def is_connected(self) -> bool:
         return self._connected
@@ -287,6 +289,52 @@ class TestDiscardInheritedConnection:
         assert db_client.db is fake
         assert db_client._inherited_clients == []
         assert fake.disconnect_calls == 0
+
+
+class TestDeleteProductLimpezaDeGrupos:
+    """Falha na limpeza dos grupos não pode virar 404 com o produto já apagado."""
+
+    def test_falha_temporaria_na_limpeza_reconecta_e_mantem_true(self, fake_prisma):
+        fake = fake_prisma()
+        fake.pricehistory.delete_many.return_value = MagicMock()
+        fake.product.delete.return_value = MagicMock(name="produto_apagado")
+        fake.productgroup.find_many.side_effect = [
+            db_client.HTTPClientClosedError("sessão fechada"),
+            [],
+        ]
+
+        assert db_client.delete_product("prod-1") is True
+
+        assert fake.productgroup.find_many.call_count == 2
+        assert fake.product.delete.call_count == 1   # a exclusão NÃO é repetida
+        assert fake.disconnect_calls == 1
+        assert fake.connect_calls == 1
+
+    def test_limpeza_que_falha_de_novo_nao_desfaz_a_exclusao(self, fake_prisma, caplog):
+        fake = fake_prisma()
+        fake.pricehistory.delete_many.return_value = MagicMock()
+        fake.product.delete.return_value = MagicMock(name="produto_apagado")
+        fake.productgroup.find_many.side_effect = db_client.HTTPClientClosedError("sessão fechada")
+
+        with caplog.at_level(logging.ERROR, logger="execution.db_client"):
+            assert db_client.delete_product("prod-1") is True
+
+        assert fake.productgroup.find_many.call_count == 2
+        assert fake.product.delete.call_count == 1
+        assert any(
+            r.levelno == logging.ERROR and "falhou a limpeza" in r.getMessage().lower()
+            for r in caplog.records
+        )
+
+    def test_falha_na_exclusao_devolve_false_sem_tentar_limpar(self, fake_prisma):
+        fake = fake_prisma()
+        fake.pricehistory.delete_many.return_value = MagicMock()
+        fake.product.delete.side_effect = ValueError("id inválido")
+
+        assert db_client.delete_product("prod-1") is False
+
+        assert fake.product.delete.call_count == 1
+        assert fake.productgroup.find_many.call_count == 0
 
 
 class TestWorkerProcessInit:
