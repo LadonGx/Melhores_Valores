@@ -1,11 +1,14 @@
+import functools
 import logging
 import sys
+import threading
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
 from prisma import Prisma
-from prisma.errors import UniqueViolationError
+from prisma.engine.errors import EngineConnectionError, NotConnectedError
+from prisma.errors import ClientNotConnectedError, HTTPClientClosedError, UniqueViolationError
 from prisma.models import Product, PriceHistory
 
 _BRT = ZoneInfo("America/Sao_Paulo")
@@ -20,22 +23,98 @@ logger = logging.getLogger(__name__)
 
 db = Prisma()
 
+# Únicas exceções que indicam conexão quebrada e disparam reconexão (qualquer outra sobe como antes).
+_CONNECTION_ERRORS = (HTTPClientClosedError, ClientNotConnectedError, EngineConnectionError, NotConnectedError)
+
+_conn_lock = threading.RLock()
+# Sobe a cada reset: quem viu uma geração antiga sabe que outra thread já reconectou.
+_connection_generation: int = 0
+# Clientes herdados do processo pai (fork do Celery): guardados vivos para o __del__ não parar o engine do pai.
+_inherited_clients: list = []
+
+
+# No prisma 0.11, se o connect() falha (ex.: banco fora do ar) o engine continua preenchido e a sessão
+# HTTP dele já foi fechada; is_connected() segue True e um novo connect() reaproveita esse engine morto.
+# Por isso, ao falhar, disconnect() zera o engine para o próximo connect() criar um novo.
 def connect_db():
     """
     Inicializa a conexão com o banco de dados PostgreSQL se necessário.
     Utilizado internamente pelas funções ou pode ser chamado explicitamente no startup da aplicação.
+    Se o connect falhar, descarta o cliente meio aberto e relança a exceção original.
     """
-    if not db.is_connected():
+    if db.is_connected():
+        return
+    with _conn_lock:
+        if db.is_connected():
+            return
         logger.info("Estabelecendo conexão síncrona com o PostgreSQL...")
-        
+
         # Bugfix: Celery substitui o sys.stdout por um LoggingProxy sem método fileno()
         # O Prisma-Python usa Popen por baixo dos panos e quebra requerendo esse método.
         if not hasattr(sys.stdout, 'fileno'):
             sys.stdout.fileno = lambda: 1
         if not hasattr(sys.stderr, 'fileno'):
             sys.stderr.fileno = lambda: 2
-            
-        db.connect()
+
+        try:
+            db.connect()
+        except Exception as e:
+            logger.exception("Falha ao conectar ao banco (%s: %s); descartando o cliente", type(e).__name__, e)
+            try:
+                db.disconnect()
+            except Exception as disconnect_error:
+                logger.warning(
+                    "Falha ao descartar o cliente do banco (%s: %s)",
+                    type(disconnect_error).__name__, disconnect_error,
+                )
+            raise
+
+
+# Derruba o cliente (o disconnect() zera o engine mesmo se o close() falhar) e conecta de novo.
+# Com seen_generation, só reseta se ninguém reconectou desde que o chamador viu aquela geração.
+def reset_db_connection(seen_generation: int | None = None) -> None:
+    """Descarta a conexão atual e abre outra. A exceção do novo connect (se houver) sobe."""
+    global _connection_generation
+    with _conn_lock:
+        if seen_generation is not None and seen_generation != _connection_generation:
+            return
+        try:
+            db.disconnect()
+        except Exception as e:
+            logger.warning("Falha ao desconectar do banco durante o reset (%s: %s)", type(e).__name__, e)
+        _connection_generation += 1
+        connect_db()
+
+
+def _with_reconnect(fn):
+    """Repete a função uma vez, depois de reconectar, se a conexão com o banco estiver quebrada."""
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        generation = _connection_generation
+        try:
+            return fn(*args, **kwargs)
+        except _CONNECTION_ERRORS as e:
+            logger.warning(
+                "Conexão com o banco quebrada em %s (%s: %s); reconectando e repetindo uma vez",
+                fn.__name__, type(e).__name__, e,
+            )
+            reset_db_connection(generation)
+            return fn(*args, **kwargs)
+    return wrapper
+
+
+def discard_inherited_connection() -> None:
+    """
+    Para o início de cada processo filho do Celery (fork): abandona o cliente herdado do pai sem
+    chamar disconnect() (isso mataria o query engine do pai) e deixa um Prisma() novo, que conecta
+    sozinho na primeira função que usar o banco.
+    """
+    global _conn_lock, db
+    _conn_lock = threading.RLock()  # um lock herdado do pai pode ter vindo travado
+    if db.is_connected():
+        _inherited_clients.append(db)
+        db = Prisma()
+        logger.info("Conexão herdada do processo pai descartada (sem disconnect); o filho conecta sob demanda.")
 
 # Fragmentos que indicam erro de scraping (rate limit, bloqueio anti-bot, etc.)
 # Verificação por substring — qualquer nome que CONTENHA um desses fragmentos é descartado.
@@ -63,6 +142,7 @@ def _is_garbage_name(name: str | None) -> bool:
 is_garbage_name = _is_garbage_name
 
 
+@_with_reconnect
 def get_or_create_product(url: str, name: str | None = None, store: str | None = None, image_url: str | None = None) -> Product:
     """
     Busca um produto na tabela Product pela URL (única).
@@ -106,11 +186,23 @@ def get_or_create_product(url: str, name: str | None = None, store: str | None =
         logger.error(f"Falha ao obter ou criar produto para url {url}: {e}")
         raise
 
+@_with_reconnect
+def _find_product_by_id(product_id: str) -> Product | None:
+    connect_db()
+    return db.product.find_unique(where={"id": product_id})
+
+
+@_with_reconnect
+def _update_product(product_id: str, data: dict) -> Product | None:
+    connect_db()
+    return db.product.update(where={"id": product_id}, data=data)
+
+
 def get_product_by_id(product_id: str) -> Product | None:
     """Retorna um produto pelo ID, ou None se não existir."""
     connect_db()
     try:
-        return db.product.find_unique(where={"id": product_id})
+        return _find_product_by_id(product_id)
     except Exception as e:
         logger.error(f"Erro ao buscar produto {product_id}: {e}")
         return None
@@ -120,7 +212,7 @@ def update_product_name(product_id: str, name: str) -> Product | None:
     """Atualiza manualmente o nome de um produto pelo ID."""
     connect_db()
     try:
-        return db.product.update(where={"id": product_id}, data={"name": name})
+        return _update_product(product_id, {"name": name})
     except Exception as e:
         logger.error(f"Erro ao atualizar nome do produto {product_id}: {e}")
         return None
@@ -130,7 +222,7 @@ def update_product_status(product_id: str, status: str) -> Product | None:
     """Atualiza o status de monitoramento de um produto ('active' ou 'paused')."""
     connect_db()
     try:
-        return db.product.update(where={"id": product_id}, data={"status": status})
+        return _update_product(product_id, {"status": status})
     except Exception as e:
         logger.error(f"Erro ao atualizar status do produto {product_id}: {e}")
         return None
@@ -161,11 +253,16 @@ def mark_product_checked(product_id: str, status: str, error: str | None = None)
     else:
         data["lastCheckError"] = error
     try:
-        connect_db()
-        return db.product.update(where={"id": product_id}, data=data)
+        return _update_product(product_id, data)
     except Exception as e:
         logger.error(f"Erro ao registrar checagem ({status}) do produto {product_id}: {e}")
         return None
+
+
+@_with_reconnect
+def _create_check_attempt(data: dict) -> None:
+    connect_db()
+    db.checkattempt.create(data=data)
 
 
 def record_check_attempt(
@@ -196,8 +293,7 @@ def record_check_attempt(
         "trigger": trigger or "scheduled",
     }
     try:
-        connect_db()
-        db.checkattempt.create(data=data)
+        _create_check_attempt(data)
     except Exception as e:
         logger.error(f"Erro ao registrar tentativa de checagem ({status}) do produto {product_id}: {e}")
 
@@ -212,12 +308,12 @@ def set_product_format(product_id: str, product_format: str | None) -> None:
     """
     value = product_format if product_format in _PRODUCT_FORMATS else None
     try:
-        connect_db()
-        db.product.update(where={"id": product_id}, data={"format": value})
+        _update_product(product_id, {"format": value})
     except Exception as e:
         logger.error(f"Erro ao gravar o formato do produto {product_id}: {e}")
 
 
+@_with_reconnect
 def get_check_attempt_counts(days: int, trigger: str | None = None) -> list[dict]:
     """
     Contagem de CheckAttempt dos últimos `days` dias, agrupada por loja, status, motivo
@@ -255,6 +351,7 @@ def get_check_attempt_counts(days: int, trigger: str | None = None) -> list[dict
     ]
 
 
+@_with_reconnect
 def add_price_history(
     product_id: str,
     price: float | None,
@@ -337,6 +434,7 @@ def _stats_base_cte(where: str) -> str:
                )'''
 
 
+@_with_reconnect
 def get_price_stats(product_id: str) -> dict:
     """
     Calcula estatísticas de preço agregadas no banco (não em Python).
@@ -379,6 +477,7 @@ def get_price_stats(product_id: str) -> dict:
         raise
 
 
+@_with_reconnect
 def get_group_price_stats(product_ids: list[str]) -> dict:
     """
     Calcula estatísticas agregadas (mínimo e mediana reais, sobre os preços
@@ -414,6 +513,7 @@ def get_group_price_stats(product_ids: list[str]) -> dict:
         raise
 
 
+@_with_reconnect
 def get_latest_price_entry(product_id: str) -> PriceHistory | None:
     """Retorna a linha de histórico mais recente do produto, ou None se não houver nenhuma."""
     connect_db()
@@ -427,6 +527,7 @@ def get_latest_price_entry(product_id: str) -> PriceHistory | None:
         raise
 
 
+@_with_reconnect
 def get_price_history_chart(product_id: str, days: int | None) -> list[PriceHistory]:
     """Retorna os pontos de histórico dentro da janela de dias informada (ou tudo, se None), mais antigos primeiro."""
     connect_db()
@@ -440,6 +541,7 @@ def get_price_history_chart(product_id: str, days: int | None) -> list[PriceHist
         raise
 
 
+@_with_reconnect
 def get_price_history_page(product_id: str, page: int, limit: int) -> tuple[list[PriceHistory], int]:
     """Retorna uma página do histórico bruto (mais recentes primeiro) e o total de registros."""
     connect_db()
@@ -457,6 +559,7 @@ def get_price_history_page(product_id: str, page: int, limit: int) -> tuple[list
         raise
 
 
+@_with_reconnect
 def get_all_products() -> list:
     """Retorna todos os produtos com a última entrada de preço (para exibição no dashboard)."""
     connect_db()
@@ -475,6 +578,7 @@ def get_all_products() -> list:
         raise
 
 
+@_with_reconnect
 def get_products_with_history() -> list:
     """Retorna todos os produtos com o histórico de preços completo (mais recentes primeiro)."""
     connect_db()
@@ -492,6 +596,13 @@ def get_products_with_history() -> list:
         raise
 
 
+@_with_reconnect
+def _delete_product_rows(product_id: str):
+    connect_db()
+    db.pricehistory.delete_many(where={"productId": product_id})
+    return db.product.delete(where={"id": product_id})
+
+
 def delete_product(product_id: str) -> bool:
     """
     Remove um produto e todo seu histórico de preços pelo ID.
@@ -502,15 +613,21 @@ def delete_product(product_id: str) -> bool:
     """
     connect_db()
     try:
-        db.pricehistory.delete_many(where={"productId": product_id})
-        deleted = db.product.delete(where={"id": product_id})
-        logger.info(f"Produto {product_id} removido com sucesso.")
-        # Os itens de grupo saem em cascata; grupos que ficaram com < 2 anúncios somem
-        _prune_small_groups()
-        return deleted is not None
+        deleted = _delete_product_rows(product_id)
     except Exception as e:
         logger.error(f"Erro ao deletar produto {product_id}: {e}")
         return False
+    logger.info(f"Produto {product_id} removido com sucesso.")
+    # Os itens de grupo saem em cascata; grupos que ficaram com < 2 anúncios somem.
+    # Falha na limpeza não pode virar False (404) para um produto que já foi apagado.
+    try:
+        _prune_small_groups_after_delete()
+    except Exception as e:
+        logger.error(
+            f"Produto {product_id} removido, mas falhou a limpeza dos grupos com menos de "
+            f"{MIN_GROUP_SIZE} anúncios: {e}"
+        )
+    return deleted is not None
 
 
 # ─────────────────────────────────────────────
@@ -545,12 +662,21 @@ def _prune_small_groups() -> int:
     return len(small)
 
 
+@_with_reconnect
+def _prune_small_groups_after_delete() -> int:
+    """Versão com reconexão de _prune_small_groups, usada por delete_product."""
+    connect_db()
+    return _prune_small_groups()
+
+
+@_with_reconnect
 def list_groups() -> list[dict]:
     connect_db()
     groups = db.productgroup.find_many(include={"items": True}, order={"createdAt": "asc"})
     return [_serialize_group(g) for g in groups]
 
 
+@_with_reconnect
 def create_group(name: str, product_ids: list[str]) -> dict:
     """
     Cria um grupo com os anúncios informados (ids repetidos ou inexistentes são ignorados).
@@ -584,6 +710,7 @@ def create_group(name: str, product_ids: list[str]) -> dict:
     return _serialize_group(group)
 
 
+@_with_reconnect
 def add_products_to_group(group_id: str, product_ids: list[str]) -> dict:
     """
     Adiciona anúncios a um grupo existente (ids repetidos, inexistentes ou que já estão
@@ -621,6 +748,7 @@ def add_products_to_group(group_id: str, product_ids: list[str]) -> dict:
     return _serialize_group(group)
 
 
+@_with_reconnect
 def delete_group(group_id: str) -> bool:
     """Desfaz o grupo (os anúncios continuam monitorados). False se não existir."""
     connect_db()
@@ -630,6 +758,7 @@ def delete_group(group_id: str) -> bool:
     return True
 
 
+@_with_reconnect
 def remove_product_from_group(group_id: str, product_id: str) -> dict | None:
     """
     Tira um anúncio do grupo. Se o grupo ficar com menos de MIN_GROUP_SIZE anúncios,
@@ -656,6 +785,12 @@ def remove_product_from_group(group_id: str, product_id: str) -> dict | None:
 # SearchResult — Busca automática de produtos
 # ─────────────────────────────────────────────
 
+@_with_reconnect
+def _create_search_result(data: dict) -> None:
+    connect_db()
+    db.searchresult.create(data=data)
+
+
 def save_search_results(search_id: str, query: str, results: list[dict]) -> int:
     """
     Persiste a lista de resultados de busca no banco de dados.
@@ -673,7 +808,7 @@ def save_search_results(search_id: str, query: str, results: list[dict]) -> int:
     saved = 0
     for item in results:
         try:
-            db.searchresult.create(data={
+            _create_search_result({
                 "search_id":    search_id,
                 "query":        query,
                 "store":        item["store"],
@@ -692,6 +827,22 @@ def save_search_results(search_id: str, query: str, results: list[dict]) -> int:
     return saved
 
 
+@_with_reconnect
+def _last_valid_price_for_url(url: str) -> float | None:
+    connect_db()
+    product = db.product.find_unique(where={"url": url})
+    if not product:
+        return None
+    entries = db.pricehistory.find_many(
+        where={"productId": product.id, "inStock": True},
+        order={"scrapedAt": "desc"},
+        take=1,
+    )
+    if entries and entries[0].price and entries[0].price > 0:
+        return entries[0].price
+    return None
+
+
 def get_last_valid_price_for_url(url: str) -> float | None:
     """
     Returns the most recent positive price recorded for a product URL.
@@ -700,20 +851,19 @@ def get_last_valid_price_for_url(url: str) -> float | None:
     """
     connect_db()
     try:
-        product = db.product.find_unique(where={"url": url})
-        if not product:
-            return None
-        entries = db.pricehistory.find_many(
-            where={"productId": product.id, "inStock": True},
-            order={"scrapedAt": "desc"},
-            take=1,
-        )
-        if entries and entries[0].price and entries[0].price > 0:
-            return entries[0].price
-        return None
+        return _last_valid_price_for_url(url)
     except Exception as e:
         logger.error("Erro ao buscar último preço para sanity check | url=%s | %s", url, e)
         return None
+
+
+@_with_reconnect
+def _find_search_results(search_id: str) -> list:
+    connect_db()
+    return db.searchresult.find_many(
+        where={"search_id": search_id},
+        order={"price": "asc"},
+    )
 
 
 def get_search_results(search_id: str) -> list:
@@ -729,10 +879,7 @@ def get_search_results(search_id: str) -> list:
     """
     connect_db()
     try:
-        return db.searchresult.find_many(
-            where={"search_id": search_id},
-            order={"price": "asc"},
-        )
+        return _find_search_results(search_id)
     except Exception as e:
         logger.error(f"[db_client] Erro ao buscar SearchResults: {e}")
         return []

@@ -7,12 +7,14 @@ from urllib.parse import urlparse, urlunparse
 
 from celery import Celery
 from celery.schedules import crontab
+from celery.signals import worker_process_init
 from dotenv import load_dotenv
 
 from .adapters import normalize_store, parse_product_data
 from .cache_manager import get_cached_price, set_cached_price
 from .db_client import (
     add_price_history,
+    discard_inherited_connection,
     get_all_products,
     get_last_valid_price_for_url,
     get_or_create_product,
@@ -38,6 +40,16 @@ app = Celery("tasks", broker=os.getenv("REDIS_URL", "redis://localhost:6379/1"))
 # prazo as faria ser reentregues e rodar em duplicata. Ver ML_SCHEDULE_MAX_WINDOW_S abaixo.
 BROKER_VISIBILITY_TIMEOUT_S = 3600
 app.conf.broker_transport_options = {"visibility_timeout": BROKER_VISIBILITY_TIMEOUT_S}
+
+
+# O worker roda em prefork com o Beat embutido e `--max-tasks-per-child=20`: cada processo filho
+# nasce sem o cliente do banco herdado do pai. O handler não conecta (a primeira consulta conecta)
+# e não desconecta o cliente herdado, porque o query engine dele pertence ao processo pai.
+def _fresh_db_client_per_process(**kwargs: Any) -> None:
+    discard_inherited_connection()
+
+
+worker_process_init.connect(_fresh_db_client_per_process)
 
 # ─── Agendamento espaçado do Mercado Livre ────────────────────────────────────
 # Em 11/11 as 9 checagens do ML das 15:00 caíram 9/9 em login_wall: a rodada enfileirava tudo

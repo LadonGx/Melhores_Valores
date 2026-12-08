@@ -20,12 +20,27 @@ sys.modules["prisma.models"] = prisma_stub
 # prisma.errors precisa de classes de exceção de verdade (usadas em "except")
 prisma_errors_stub = MagicMock()
 prisma_errors_stub.UniqueViolationError = type("UniqueViolationError", (Exception,), {})
+prisma_errors_stub.HTTPClientClosedError = type("HTTPClientClosedError", (Exception,), {})
+prisma_errors_stub.ClientNotConnectedError = type("ClientNotConnectedError", (Exception,), {})
 sys.modules["prisma.errors"] = prisma_errors_stub
+
+# prisma.engine.errors também precisa de exceção de verdade: db_client faz
+# "from prisma.engine.errors import EngineConnectionError" no "except" da reconexão
+prisma_engine_errors_stub = MagicMock()
+prisma_engine_errors_stub.EngineConnectionError = type("EngineConnectionError", (Exception,), {})
+prisma_engine_errors_stub.NotConnectedError = type("NotConnectedError", (Exception,), {})
+prisma_engine_stub = MagicMock()
+prisma_engine_stub.errors = prisma_engine_errors_stub
+sys.modules["prisma.engine"] = prisma_engine_stub
+sys.modules["prisma.engine.errors"] = prisma_engine_errors_stub
 
 # Stub celery and redis (not needed for unit tests)
 celery_stub = MagicMock()
 sys.modules["celery"] = celery_stub
 sys.modules["celery.schedules"] = celery_stub
+# worker_tasks faz "from celery.signals import worker_process_init" e registra o
+# handler com worker_process_init.connect(...) (os testes conferem esse registro)
+sys.modules["celery.signals"] = celery_stub
 
 # Stub dotenv
 dotenv_stub = MagicMock()
