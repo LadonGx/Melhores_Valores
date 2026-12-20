@@ -347,6 +347,7 @@ class TestWorkerProcessInit:
         monkeypatch.setattr(
             worker_tasks, "discard_inherited_connection", lambda: chamadas.append(1)
         )
+        monkeypatch.setattr(worker_tasks, "reap_orphan_query_engines", lambda: 0)
 
         worker_tasks._fresh_db_client_per_process(sender=None)
 
