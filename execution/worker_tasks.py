@@ -7,7 +7,7 @@ from urllib.parse import urlparse, urlunparse
 
 from celery import Celery
 from celery.schedules import crontab
-from celery.signals import worker_process_init
+from celery.signals import worker_process_init, worker_process_shutdown
 from dotenv import load_dotenv
 
 from .adapters import normalize_store, parse_product_data
@@ -20,8 +20,10 @@ from .db_client import (
     get_or_create_product,
     is_garbage_name as _is_garbage_name,
     mark_product_checked,
+    reap_orphan_query_engines,
     record_check_attempt,
     set_product_format,
+    shutdown_db_connection,
 )
 from .scraping_orchestrator import scrape_product_with_meta
 from .search_orchestrator import run_product_search
@@ -43,13 +45,25 @@ app.conf.broker_transport_options = {"visibility_timeout": BROKER_VISIBILITY_TIM
 
 
 # O worker roda em prefork com o Beat embutido e `--max-tasks-per-child=20`: cada processo filho
-# nasce sem o cliente do banco herdado do pai. O handler não conecta (a primeira consulta conecta)
-# e não desconecta o cliente herdado, porque o query engine dele pertence ao processo pai.
+# nasce sem o cliente do banco herdado do pai. O init não conecta (a primeira consulta conecta) e não
+# desconecta o cliente herdado, porque o query engine dele pertence ao processo pai; só limpa os órfãos
+# que escaparam do shutdown (SIGKILL, OOM, time limit).
 def _fresh_db_client_per_process(**kwargs: Any) -> None:
     discard_inherited_connection()
+    reap_orphan_query_engines()
+
+
+# O billiard encerra o filho com os._exit() (sem atexit), então o query engine (subprocesso Popen) do
+# filho ficaria órfão e adotado pelo PID 1 — o processo principal do Celery — segurando a conexão com
+# o Postgres até esgotar `max_connections`. Antes do os._exit() o billiard dispara este sinal no filho,
+# que encerra o engine daquele processo.
+def _close_db_engine_on_process_shutdown(**kwargs: Any) -> None:
+    shutdown_db_connection()
 
 
 worker_process_init.connect(_fresh_db_client_per_process)
+worker_process_shutdown.connect(_close_db_engine_on_process_shutdown)
+
 
 # ─── Agendamento espaçado do Mercado Livre ────────────────────────────────────
 # Em 11/11 as 9 checagens do ML das 15:00 caíram 9/9 em login_wall: a rodada enfileirava tudo

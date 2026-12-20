@@ -1,7 +1,11 @@
 import functools
 import logging
+import os
+import signal
+import subprocess
 import sys
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -115,6 +119,152 @@ def discard_inherited_connection() -> None:
         _inherited_clients.append(db)
         db = Prisma()
         logger.info("Conexão herdada do processo pai descartada (sem disconnect); o filho conecta sob demanda.")
+
+
+# Processo (Popen) do query engine de um cliente Prisma; None se não houver ou se não for possível ler.
+def _engine_process(client) -> subprocess.Popen | None:
+    try:
+        return client._engine.process
+    except Exception:
+        return None
+
+
+# Encerra o query engine deste processo. O billiard sai do filho com os._exit() (sem atexit), então sem isto
+# o engine fica órfão e segura a conexão com o Postgres. Sem _conn_lock: roda no encerramento e não pode travar.
+# O filho do pool do billiard IGNORA SIGINT de propósito e o engine herda esse SIG_IGN no Popen/exec. O
+# disconnect() do Prisma só manda SIGINT, espera o timeout inteiro, manda SIGKILL e não dá wait: cada reciclagem
+# atrasaria 5 s e deixaria o engine como zumbi. Por isso terminamos o engine antes com SIGTERM + wait (que também
+# o recolhe); o disconnect() depois retorna na hora e ainda fecha a sessão HTTP e zera o engine do cliente.
+def shutdown_db_connection(timeout_s: float = 5.0) -> None:
+    """Encerra o query engine deste processo (SIGTERM, SIGKILL após timeout_s) e desconecta o Prisma. Nunca levanta."""
+    try:
+        if not db.is_connected():
+            logger.debug("Nenhum query engine para encerrar no processo (pid=%s).", os.getpid())
+            return
+    except Exception as e:
+        logger.warning("Falha ao encerrar o query engine do processo (%s: %s)", type(e).__name__, e)
+        return
+
+    try:
+        proc = _engine_process(db)
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=timeout_s)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=1.0)
+    except Exception as e:
+        logger.warning("Falha ao terminar o query engine do processo (%s: %s)", type(e).__name__, e)
+
+    try:
+        db.disconnect(timeout=timedelta(seconds=timeout_s))
+        logger.info("Query engine do processo (pid=%s) encerrado.", os.getpid())
+    except Exception as e:
+        logger.warning("Falha ao encerrar o query engine do processo (%s: %s)", type(e).__name__, e)
+
+
+# PIDs dos engines dos clientes herdados do pai: pertencem a ele e nunca podem ser mortos pela limpeza.
+def _inherited_engine_pids() -> set[int]:
+    pids: set[int] = set()
+    for client in list(_inherited_clients):
+        try:
+            pid = client._engine.process.pid
+            if pid:
+                pids.add(int(pid))
+        except Exception:
+            continue  # cliente sem engine/processo: nada a proteger
+    return pids
+
+
+# Lê PPid e State de <proc_root>/<pid>/status; None se o processo sumiu ou o arquivo não pôde ser lido.
+def _read_proc_status(proc_root: str, pid: str) -> tuple[int | None, str] | None:
+    try:
+        with open(os.path.join(proc_root, pid, "status"), "r", encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return None
+    ppid: int | None = None
+    state = ""
+    for line in lines:
+        if line.startswith("PPid:"):
+            try:
+                ppid = int(line.split(":", 1)[1].strip())
+            except ValueError:
+                ppid = None
+        elif line.startswith("State:"):
+            state = line.split(":", 1)[1].strip()[:1]
+    return ppid, state
+
+
+# Nome do binário do query engine: na imagem Docker é ".../node_modules/prisma/query-engine-debian-openssl-3.0.x";
+# o prefixo "prisma-" cobre outras instalações do Prisma Python.
+_QUERY_ENGINE_PREFIXES = ("query-engine", "prisma-query-engine")
+
+
+# True se <proc_root>/<pid> ainda é um query engine vivo (não zumbi) cujo pai é expected_ppid.
+# Usado na varredura e de novo antes do SIGKILL: o PID pode ter sido reutilizado durante a espera.
+def _is_orphan_query_engine(proc_root: str, pid: int | str, expected_ppid: int) -> bool:
+    try:
+        with open(os.path.join(proc_root, str(pid), "cmdline"), "rb") as f:
+            argv0 = f.read().split(b"\0", 1)[0]
+    except OSError:
+        return False  # processo morreu
+    if not argv0 or not os.path.basename(os.fsdecode(argv0)).startswith(_QUERY_ENGINE_PREFIXES):
+        return False
+    status = _read_proc_status(proc_root, str(pid))
+    return status is not None and status[0] == expected_ppid and status[1] != "Z"
+
+
+# Engines órfãos: o filho morreu sem fechar o Prisma e o engine foi adotado pelo processo principal do Celery
+# (PID 1 no container). Só mata o que é binário query-engine*, filho direto de quem limpa, e que não
+# é engine de cliente herdado nem do próprio processo. Fora do container os órfãos vão para outro pai: nada é morto.
+def reap_orphan_query_engines(proc_root: str = "/proc", kill_timeout_s: float = 3.0) -> int:
+    """Encerra query engines órfãos adotados pelo processo pai e devolve quantos foram encerrados. Nunca levanta."""
+    if not sys.platform.startswith("linux") or not os.path.isdir(proc_root):
+        return 0
+
+    killed: list[int] = []
+    try:
+        expected_ppid = os.getppid()
+        protected = _inherited_engine_pids() | {os.getpid()}
+
+        for entry in os.listdir(proc_root):
+            if not entry.isdigit() or int(entry) in protected:
+                continue
+            if not _is_orphan_query_engine(proc_root, entry, expected_ppid):
+                continue  # não é engine órfão deste pai (ou morreu durante a varredura)
+
+            pid = int(entry)
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                continue
+            except OSError as e:  # inclui PermissionError
+                logger.warning("Não foi possível encerrar o query engine órfão pid=%s (%s: %s)", pid, type(e).__name__, e)
+                continue
+            killed.append(pid)
+
+        # Dá um tempo para o SIGTERM fazer efeito; quem sobrar (e ainda for engine órfão com o mesmo pai,
+        # senão o PID foi reutilizado por outro processo) leva SIGKILL.
+        deadline = time.monotonic() + kill_timeout_s
+        while (kill_timeout_s > 0 and time.monotonic() < deadline
+               and any(_is_orphan_query_engine(proc_root, p, expected_ppid) for p in killed)):
+            time.sleep(0.1)
+        for pid in killed:
+            if _is_orphan_query_engine(proc_root, pid, expected_ppid):
+                try:
+                    os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+                except ProcessLookupError:
+                    pass
+                except OSError as e:
+                    logger.warning("Não foi possível forçar o fim do query engine pid=%s (%s: %s)", pid, type(e).__name__, e)
+    except Exception as e:
+        logger.warning("Falha na limpeza de query engines órfãos (%s: %s)", type(e).__name__, e)
+
+    if killed:
+        logger.warning("Query engines órfãos encerrados: %d (pids=%s)", len(killed), killed)
+    return len(killed)
 
 # Fragmentos que indicam erro de scraping (rate limit, bloqueio anti-bot, etc.)
 # Verificação por substring — qualquer nome que CONTENHA um desses fragmentos é descartado.
